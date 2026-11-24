@@ -6931,13 +6931,14 @@ def read_delta(
         and drops the rows deletion vectors delete. It raises
         ``NotImplementedError`` for tables that need a reader feature other
         than ``timestampNtz``, ``columnMapping``, ``deletionVectors``,
-        ``v2Checkpoint`` and ``vacuumProtocolCheck``, or that have binary
-        partition columns, and ``ValueError`` if ``include_paths`` would
-        replace the table's own ``path`` column or, once the dataset runs, if
-        the log names data files outside the table directory, as a shallow
-        clone's does. The driver and the worker nodes need read access to the
-        table; credentials in ``storage_options`` are passed to the Ray tasks
-        that list and read its files. To read with the V1 reader, set
+        ``typeWidening``, ``v2Checkpoint`` and ``vacuumProtocolCheck``, or that
+        have binary partition columns, and ``ValueError`` if
+        ``include_paths`` would replace the table's own ``path`` column or,
+        once the dataset runs, if the log names data files outside the table
+        directory, as a shallow clone's does. The driver and the worker nodes
+        need read access to the table; credentials in ``storage_options`` are
+        passed to the Ray tasks that list and read its files. To read with
+        the V1 reader, set
         ``ray.data.DataContext.get_current().use_datasource_v2 = False`` (or
         ``RAY_DATA_USE_DATASOURCE_V2=0`` in the environment before importing
         Ray). This shared setting also affects ``read_parquet()`` and
