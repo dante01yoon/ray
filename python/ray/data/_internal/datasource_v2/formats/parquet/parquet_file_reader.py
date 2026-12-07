@@ -1,3 +1,4 @@
+import itertools
 import logging
 import math
 from concurrent.futures import ThreadPoolExecutor
@@ -181,28 +182,6 @@ def _estimate_batch_size_from_metadata(
     return target_batch_size
 
 
-def _split_stubbed(manifest: FileManifest) -> Tuple[int, FileManifest]:
-    """Split a manifest into the row count of its stubbed runs and the rows
-    still to read."""
-    stub_rows = 0
-    to_read: List[int] = []
-    for idx, chunk_metadata in enumerate(manifest.file_chunk_metadatas):
-        if chunk_metadata is None:
-            to_read.append(idx)
-            continue
-        chunk = FileChunk.from_metadata(chunk_metadata)
-        if chunk.matched_rows is not None:
-            stub_rows += chunk.matched_rows
-        else:
-            to_read.append(idx)
-
-    if len(to_read) == len(manifest):
-        return stub_rows, manifest
-
-    read_mask = pa.array(to_read, type=pa.int64())
-    return stub_rows, FileManifest(manifest.as_block().take(read_mask))
-
-
 def _estimate_batch_size_from_chunk_stats(
     size_bytes: int,
     num_rows: int,
@@ -281,6 +260,18 @@ def _min_max_nulls_from_stats(
     return result
 
 
+def _fully_matched_row_groups(manifest: FileManifest) -> Dict[str, Set[int]]:
+    """The row groups of each file in ``manifest`` whose every row passes the
+    pushed filter."""
+    matched: Dict[str, Set[int]] = {}
+    for path, chunk_metadata in zip(manifest.paths, manifest.file_chunk_metadatas):
+        if chunk_metadata is None:
+            continue
+        chunk = FileChunk.from_metadata(chunk_metadata)
+        matched.setdefault(str(path), set()).update(chunk.fully_matched_unit_ids)
+    return matched
+
+
 @DeveloperAPI
 class ParquetFileReader(FileReader, SupportsMetadata):
     """Parquet-specific file reader with adaptive batch sizing.
@@ -345,7 +336,8 @@ class ParquetFileReader(FileReader, SupportsMetadata):
                 ``dataset_kwargs`` arg on the V2 path.
             min_max_columns: Columns that only a ``min()`` or ``max()`` reads.
                 Row groups whose statistics give them are answered with
-                stand-in rows instead of being read.
+                stand-in rows instead of being read; under a filter, only
+                fully matched row groups.
         """
         super().__init__(
             format=FileFormat.PARQUET,
@@ -372,6 +364,9 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         self._target_block_size = target_block_size
         self._parquet_format_kwargs: Dict[str, Any] = parquet_format_kwargs or {}
         self._min_max_columns = tuple(min_max_columns)
+        # Under a filter, the row groups of each file whose statistics may answer
+        # ``min_max_columns``; set by each ``read``. ``None`` means all.
+        self._min_max_row_groups: Optional[Dict[str, Set[int]]] = None
         # ``None`` until the first read sizes batches. Not an ``object()``
         # sentinel: a reader pickled before its first read would get a copy
         # that no longer compares identical to it.
@@ -666,10 +661,18 @@ class ParquetFileReader(FileReader, SupportsMetadata):
                     pa.int32() if leaf.physical_type == "INT32" else pa.int64()
                 )
 
+        answerable = (
+            None
+            if self._min_max_row_groups is None
+            else self._min_max_row_groups.get(fragment.path, set())
+        )
         values: Dict[str, List[_StatValue]] = {column: [] for column in leaf_by_column}
         to_read = []
         for row_group in fragment.row_groups:
             if row_group.metadata.num_rows == 0:
+                continue
+            if answerable is not None and row_group.id not in answerable:
+                to_read.append(row_group.id)
                 continue
             column_stats = _min_max_nulls_from_stats(
                 row_group=row_group.metadata, leaves=leaf_by_column, raw=raw_types
@@ -932,12 +935,95 @@ class ParquetFileReader(FileReader, SupportsMetadata):
 
     @override
     def read(self, input_split: FileManifest) -> Iterator[pa.Table]:
-        """Answer stubbed runs from their ``FileChunk.matched_rows`` (the listing
-        sets it only on filtered counts); read everything else."""
-        stub_rows, input_split = _split_stubbed(input_split)
-        if stub_rows:
-            yield pa.table({_BATCH_SIZE_PRESERVING_STUB_COL_NAME: pa.nulls(stub_rows)})
-        yield from super().read(input_split)
+        """Answer stubbed runs (see ``FileChunk.matched_rows``) from their row
+        counts and folder values; read everything else."""
+        from ray.data.context import DataContext
+
+        if self._min_max_columns and self._predicate is not None:
+            # Statistics cover a row group's rows only if every row passes the
+            # filter, which the listing marks as ``fully_matched``.
+            self._min_max_row_groups = _fully_matched_row_groups(manifest=input_split)
+        columns = tuple(self._columns or ())
+        # Per manifest row, the folder values that answer it, or ``None`` if it
+        # is read; and the row count of each one answered.
+        folder_values: List[Optional[Tuple[Any, ...]]] = []
+        matched_rows: Dict[int, int] = {}
+        for idx, (path, chunk_metadata) in enumerate(
+            zip(input_split.paths, input_split.file_chunk_metadatas)
+        ):
+            chunk = (
+                None
+                if chunk_metadata is None
+                else FileChunk.from_metadata(chunk_metadata)
+            )
+            if chunk is None or chunk.matched_rows is None:
+                folder_values.append(None)
+                continue
+            # The listing stubs a run only when its folders supply every column.
+            path_values = self._get_partition_values(path=path) if columns else {}
+            folder_values.append(tuple(path_values[c] for c in columns))
+            matched_rows[idx] = chunk.matched_rows
+        if not matched_rows:
+            yield from super().read(input_split)
+            return
+        order = list(range(len(input_split)))
+        if (
+            not columns
+            or not DataContext.get_current().execution_options.preserve_order
+        ):
+            # Any order goes: answer each folder's rows at once and read the rest
+            # in one pass.
+            first_seen: Dict[Optional[Tuple[Any, ...]], int] = {}
+            for idx, values in enumerate(folder_values):
+                first_seen.setdefault(values, idx)
+            order.sort(key=lambda idx: first_seen[folder_values[idx]])
+        for values, group in itertools.groupby(order, key=folder_values.__getitem__):
+            idxs = list(group)
+            if values is None:
+                indices = pa.array(idxs, type=pa.int64())
+                yield from super().read(
+                    FileManifest(input_split.as_block().take(indices))
+                )
+            else:
+                yield from self._stand_ins(
+                    columns=columns,
+                    folder_values=values,
+                    num_rows=sum(matched_rows[idx] for idx in idxs),
+                )
+
+    def _stand_ins(
+        self,
+        *,
+        columns: Tuple[str, ...],
+        folder_values: Tuple[Any, ...],
+        num_rows: int,
+    ) -> Iterator[pa.Table]:
+        """``num_rows`` rows of ``columns`` holding ``folder_values``, in tables of
+        about ``target_block_size``; a single null column for a count."""
+        if num_rows == 0:
+            return
+        if not columns:
+            # A null column holds no data, so one table of any length is cheap.
+            yield pa.table({_BATCH_SIZE_PRESERVING_STUB_COL_NAME: pa.nulls(num_rows)})
+            return
+
+        def stand_in(length: int) -> pa.Table:
+            return pa.table(
+                {
+                    column: self._broadcast_partition_value(
+                        name=column, value=value, num_rows=length
+                    )
+                    for column, value in zip(columns, folder_values)
+                }
+            )
+
+        rows_per_table = _ARROW_DEFAULT_BATCH_SIZE
+        if self._target_block_size is not None:
+            row_bytes = max(stand_in(length=1).nbytes, 1)
+            rows_per_table = max(self._target_block_size // row_bytes, 1)
+        table = stand_in(length=min(num_rows, rows_per_table))
+        for start in range(0, num_rows, len(table)):
+            yield table.slice(0, min(len(table), num_rows - start))
 
     @override
     def read_metadata(self, file_manifest: FileManifest) -> Iterator[BlockMetadata]:
